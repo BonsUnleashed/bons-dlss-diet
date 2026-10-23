@@ -63,6 +63,7 @@ public final class DlssRuntime {
     private static Object lastDimension;
     private static long statsSince;
     private static int dispatches;
+    private static final MotionFrame MOTION = new MotionFrame();
 
     private DlssRuntime() {
     }
@@ -132,6 +133,15 @@ public final class DlssRuntime {
         out.add(new StringPair("SR_UPSCALE_RATIO_HALF", Float.toString(0.5f / scale)));
         out.add(new StringPair("SR_CONFIG_SCHEMA_VERSION", "3"));
         out.add(new StringPair("BONS_DLSS_DIET_RUNTIME", "1"));
+        // 1.2.0: the patch's own knobs (#ifndef in lib/sr/srCommon.glsl): texture mip bias on top of log2(render / screen)
+        // (NVIDIA's DLSS guide: -1.0) and the pack's sharpening share (0 when our RCAS sharpens instead)
+        if (config.mipBias != null) {
+            out.add(new StringPair("SR_MIP_BIAS_EXTRA", config.mipBias));
+        }
+        if (config.packSharpen != null) {
+            out.add(new StringPair("SR_SHARPEN_MULT", config.packSharpen));
+        }
+        MOTION.reset();
         phases = Math.max(8, (int) Math.ceil(8.0 / (scale * scale)));
         packActive = true;
         activePack = name;
@@ -140,8 +150,13 @@ public final class DlssRuntime {
         uniformsSeen = false;
         dhLogged = false;
         framesSinceDispatch = 0;
-        LOG.info("Bons DLSS Diet: DLSS on for \"{}\" on {} ({}, render scale {}, preset {}, {} jitter phases)", name,
-                NativeDlss.nDevice(), activeMode.name().toLowerCase(), scale, config.presetName, phases);
+        LOG.info("Bons DLSS Diet: DLSS on for \"{}\" on {} ({}, render scale {}, preset {}, {} jitter phases; motion {}{}{}, "
+                        + "RCAS {}, mip bias {})", name, NativeDlss.nDevice(), activeMode.name().toLowerCase(), scale,
+                config.presetName, phases, config.motionMode == 0 ? "from the pack" : "ours",
+                config.motionEntities ? " + entities" + (config.motionShips ? " + ships" : "") : "",
+                (config.motionHand ? " + hand" : "") + (config.motionItems ? " + held items" : ""),
+                config.rcas > 0 ? String.format("%.2f", config.rcas) : "off",
+                config.mipBias == null ? "pack" : config.mipBias);
         return ImmutableList.copyOf(out);
     }
 
@@ -254,6 +269,17 @@ public final class DlssRuntime {
     public static void onNewTrigger() {
         resetNext = true;
         lastCamera = null;
+        MOTION.reset();
+    }
+
+    /** The hand mixins record the first-person hand's transforms only while they are used. */
+    public static boolean handCaptureWanted() {
+        return packActive && state == State.READY && config != null && config.motionHand;
+    }
+
+    /** The item mixins record held items' poses only while they are used. */
+    public static boolean itemCaptureWanted() {
+        return packActive && state == State.READY && config != null && config.motionItems;
     }
 
     // ------------------------------------------------------------------------------------------------ dispatch
@@ -299,18 +325,27 @@ public final class DlssRuntime {
         long now = System.nanoTime();
         float ms = lastDispatchNanos == 0 ? 16.7f : Math.max(0.1f, Math.min(1000.0f, (now - lastDispatchNanos) / 1.0e6f));
         lastDispatchNanos = now;
-        boolean reset = resetNext || cameraCut();
+        // a quarter of a second without frames (menu, minimised, a stall): the history is stale, and so is the motion
+        boolean reset = resetNext || cameraCut() || ms > 250.0f;
         resetNext = false;
-        DhDepth dh = config != null && config.dhDepth ? DhDepth.of(pipeline) : DhDepth.NONE;
+        int motionMode = config != null ? config.motionMode : 0;
+        boolean wantDh = config != null && (config.dhDepth || motionMode != 0);
+        DhDepth dh = wantDh ? DhDepth.of(pipeline) : DhDepth.NONE;
         if (config != null && config.dhDepth && !dhLogged) {
             dhLogged = true;
             LOG.info(dh.texture != 0
                     ? String.format("Bons DLSS Diet: DLSS gets one depth for the world and the Distant Horizons LODs (near %.3f, far %.0f)", dh.near, dh.far)
                     : "Bons DLSS Diet: dh_depth is on but Distant Horizons' depth is not available here; main depth only");
         }
+        int motionFloats = 0;
+        if (motionMode != 0) {
+            motionFloats = MOTION.build(Minecraft.m_91087_(), jitterX, jitterY, rw, rh, reset,
+                    dh.texture != 0 ? dh.projection : null, config);
+        }
         int r = NativeDlss.nDispatch(side(color, 3, readsFromAlt), targets.getDepthTexture(), side(motion, 12, readsFromAlt),
                 side(output, 11, readsFromAlt), rw, rh, ow, oh, jitterX, jitterY, reset, ms,
-                dh.texture, dh.mainM22, dh.mainM32, dh.dhM22, dh.dhM32, dh.near, dh.far);
+                dh.texture, dh.mainM22, dh.mainM32, dh.dhM22, dh.dhM32, dh.near, dh.far, config != null && config.dhDepth,
+                MOTION.buffer, motionFloats, motionFloats > 0 ? motionMode : 0, config != null ? config.rcas : 0.0f);
         if (r != 0) {
             drainNativeLog();
             fail(NativeDlss.nLastError());
@@ -323,7 +358,45 @@ public final class DlssRuntime {
         if (dispatches == 120) {
             earlyWindowOff();   // DLSS really runs here: from the next start on, without Forge's early window
         }
+        if (motionMode == 2 && dispatches % 120 == 0) {
+            motionStatsLog();
+        }
         timingLog(now);
+    }
+
+    private static final String[] MOTION_CATEGORIES = {"world", "bodies", "hand", "sky", "LOD"};
+
+    /**
+     * motion_debug: per pixel category, how far our vectors are from the pack's camera-only ones (render px histogram)
+     * and how many pixels move at all. The static world must agree with the pack (it differs only by the pack's small
+     * jitter error); bodies, the hand and LODs while bobbing are where ours differ on purpose.
+     */
+    private static void motionStatsLog() {
+        int[] s = NativeDlss.nTakeMotionStats();
+        if (s == null || s.length < 61 || s[0] <= 0) {
+            return;
+        }
+        StringBuilder b = new StringBuilder(String.format("Bons DLSS Diet motion (%d frames; %d bodies, %d ships, %d items, hand %s, LOD %s):",
+                s[0], MOTION.lastBodies, MOTION.lastShips, MOTION.lastItems, MOTION.lastHand, MOTION.lastDh));
+        for (int c = 0; c < 5; c++) {
+            int o = 1 + c * 12;
+            long n = Integer.toUnsignedLong(s[o]);
+            if (n == 0) {
+                continue;
+            }
+            b.append(String.format(" %s %d px [ours-pack <0.01 %.1f%%, <0.1 %.1f%%, <1 %.1f%%, <10 %.1f%%, max %.2f] moving %.1f%%;",
+                    MOTION_CATEGORIES[c], n / s[0], pct(s, o + 1, 1, n), pct(s, o + 1, 3, n), pct(s, o + 1, 5, n),
+                    pct(s, o + 1, 7, n), Integer.toUnsignedLong(s[o + 9]) / 1000.0, 100.0 * Integer.toUnsignedLong(s[o + 10]) / n));
+        }
+        LOG.info(b.toString());
+    }
+
+    private static double pct(int[] s, int from, int buckets, long n) {
+        long sum = 0;
+        for (int i = 0; i < buckets; i++) {
+            sum += Integer.toUnsignedLong(s[from + i]);
+        }
+        return 100.0 * sum / n;
     }
 
     private static int side(RenderTarget t, int index, ImmutableSet<Integer> readsFromAlt) {

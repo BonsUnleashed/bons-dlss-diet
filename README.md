@@ -1,4 +1,4 @@
-![Bons DLSS Diet cover - AI-generated promotional concept art](https://github.com/BonsUnleashed/bons-dlss-diet/releases/download/v1.1.0/bons-dlss-diet-cover.png)
+![Bons DLSS Diet cover - AI-generated promotional concept art](https://github.com/BonsUnleashed/bons-dlss-diet/releases/download/v1.2.0/bons-dlss-diet-cover.png)
 
 # Bons DLSS Diet
 
@@ -6,9 +6,13 @@
 
 NVIDIA DLSS for Complementary Unbound shaders on Minecraft 1.20.1 Forge. Everything is in one jar.
 
-**[Download 1.1.0](https://github.com/BonsUnleashed/bons-dlss-diet/releases/tag/v1.1.0)** for Minecraft 1.20.1 Forge · [Changelog](CHANGELOG.md) · [Build from source](BUILDING.md)
+**[Download 1.2.0](https://github.com/BonsUnleashed/bons-dlss-diet/releases/tag/v1.2.0)** for Minecraft 1.20.1 Forge · [Changelog](CHANGELOG.md) · [Build from source](BUILDING.md)
 
 Requires Oculus with Embeddium, Complementary Unbound r5.7.1 with Euphoria Patches 1.8.6, Windows and an NVIDIA RTX card. Client only. Free, MIT licensed. Also on Modrinth.
+
+## New in 1.2.0
+
+Less smearing on moving ships, mobs, hands and held weapons, plus adjustable RCAS sharpening. The night-sailing test showed a much clearer ship around lanterns. If distant textures shimmer, reduce `sharpness` or move `mip_bias` closer to `0`. See the changelog for the test limitations.
 
 ## A third more frames per second
 
@@ -20,7 +24,7 @@ At 4K with shaders on, the graphics card does almost all of the work per pixel. 
 | High view over the sea | 70 | 94 | +35% |
 | Forest from above | 41 | 59 | +44% |
 
-RTX 3080, 3840x2066, Complementary Unbound r5.7.1 + Euphoria Patches 1.8.6 with Distant Horizons, in a 550-mod pack. Same saved world and settings, measured the same night, 16 October 2026; medians of the per-second frame rate over three runs. Your numbers depend on your card, resolution and settings. DLSS pays off when the graphics card is the limit; a scene limited by the processor gains little.
+Measured with Bons DLSS Diet 1.1.0, not a new 1.2.0 benchmark. RTX 3080, 3840x2066, Complementary Unbound r5.7.1 + Euphoria Patches 1.8.6 with Distant Horizons, in a 550-mod pack. Same saved world and settings, measured the same night, 16 October 2026; medians of the per-second frame rate over three runs. Your numbers depend on your card, resolution and settings. DLSS pays off when the graphics card is the limit; a scene limited by the processor gains little.
 
 ![Forest from above: left half without DLSS, right half with Bons DLSS Diet](media/forest-split.webp)
 
@@ -30,17 +34,17 @@ Want more? DLSS Quality is the default because it looks like the native frame. B
 
 On the first start the mod writes a copy of the shader pack you already have, named `<your pack> + DLSS`, next to the original. Pick that copy in the shader menu. The original stays untouched and your shader settings carry over. The jar contains none of Complementary's code; it works like Euphoria Patches does.
 
-With the copy selected, the shaders draw everything before the final passes at the render size, jittered, and write camera motion vectors. Bons DLSS Diet hands colour, depth and motion to NVIDIA DLSS through a small native library (Vulkan, sharing the frame with OpenGL on the graphics card, no copy through the processor) and puts the full-size result back where the shaders read it.
+With the copy selected, the shaders draw everything before the final passes at the render size, jittered, and supply depth for motion reconstruction. The runtime calculates camera and object motion for entities, ships, hands and held items. Bons DLSS Diet hands colour, depth and motion to NVIDIA DLSS through a small native library (Vulkan, sharing the frame with OpenGL on the graphics card, no copy through the processor) and puts the full-size result back where the shaders read it.
 
 - **Full-resolution textures.** Roof tiles, leaves, water ripples and generated normals keep the detail of a native frame; the shaders pick the texture level for your real screen size.
 - **Everything else keeps working.** Reflections, depth of field, volumetric light, clouds, Distant Horizons LODs, the End and the Nether.
 - **DLSS replaces the shader's TAA and FXAA.** Moving mobs, turning Create gears and a sailing Valkyrien Skies deck stay crisp.
 - **Light.** About 2 ms of graphics card time per frame for DLSS itself at 4K on an RTX 3080, and well under 1 ms of the game's render thread. It runs in the game's own OpenGL context: no second window, no restart dialog.
-- **Safe.** No RTX card, an older driver, no 64-bit Windows: the pack simply runs without DLSS and the log says why. The game never crashes over it.
+- **Safe.** No RTX card, an older driver, no 64-bit Windows: the pack simply runs without DLSS and the log says why. Check the log if DLSS stays off.
 
 ## Gets along with your other mods
 
-Four small hooks, nothing else: three in Oculus (the shader pack's settings, its jitter uniform, and the step right before the pass that reads the upscaled frame) and one in Minecraft's window creation (it asks for OpenGL 4.6). Nothing is changed in any other mod.
+Hooks in Oculus supply shader settings, jitter and the upscaling step. Minecraft hooks request OpenGL 4.6 and capture hand and held-item poses during world rendering. Valkyrien Skies ship transforms are read when that mod is present.
 
 We test it in a 550-mod pack, scene by scene, with DLSS on:
 
@@ -54,7 +58,7 @@ We test it in a 550-mod pack, scene by scene, with DLSS on:
 
 | | Version | Why |
 |---|---|---|
-| Minecraft Java 1.20.1 with Forge | 47.4 or newer | |
+| Minecraft Java 1.20.1 with Forge | 47.4 or newer; tested on 47.4.28 | |
 | Oculus with Embeddium | 1.8.0 | runs the shaders |
 | Complementary Unbound with Euphoria Patches | r5.7.1 with Euphoria Patches 1.8.6 (the Euphoria Patcher mod) | the shaders being patched; this exact pair is the one we test |
 | An NVIDIA RTX graphics card | 20 series or newer, a current driver | DLSS runs on its tensor cores |
@@ -64,7 +68,7 @@ NVIDIA's DLSS library is included in the jar.
 
 ## Install
 
-1. Put `bons_dlss_diet-1.1.0.jar` in your mods folder with the mods above and start the game.
+1. Put `bons_dlss_diet-1.2.0.jar` in your mods folder with the mods above and start the game.
 2. Options, Video Settings, Shader Packs: choose `ComplementaryUnbound_r5.7.1 + EuphoriaPatches_1.8.6 + DLSS`.
 3. Play. DLSS is on. Restart the game once when convenient for the full frame rate (see below).
 
@@ -76,6 +80,9 @@ Client only. Nothing is needed on a server.
 
 - `mode`: `quality` (render at 67 %, the default), `balanced` (58 %), `performance` (50 %), `ultra_performance` (33 %), `dlaa` or `off`.
 - `preset`: the DLSS model, `K` by default (the one that looked best on our RTX 3080), or `J`, `L`, `M`, `default`.
+- `motion`: `full` (default), `camera` or `pack`; `motion_items=true` includes held-item poses.
+- `sharpening`: `rcas` (default), `pack` or `off`; `sharpness=0.5` sets RCAS strength from 0 to 1.
+- `mip_bias`: `-1.0` by default; move toward `0` for less distant texture shimmer, or use `pack`.
 - `forge_early_window`: `off` (the default) or `keep`, see below.
 - `timing_log_seconds`: log the GPU time of the DLSS passes every N seconds (0 = off).
 
@@ -85,7 +92,7 @@ Client only. Nothing is needed on a server.
 - The log says what happened: `Bons DLSS Diet: wrote "... + DLSS" from ...`, `DLSS on for ...`, or why DLSS stayed off.
 - Other Complementary versions, Complementary without Euphoria Patches and Complementary Reimagined are left untouched for now; a pack the mod does not recognise is never changed.
 - After a Complementary or Euphoria Patches update the generated folder is rebuilt on the next start as soon as the mod supports the new pair; until then it stays as it is.
-- Iris on 1.20.1 has no per-object motion vectors, so fast-moving mobs and ships carry only the camera's motion. DLSS's own history checks cover them; we saw no ghosting in our scenes.
+- Motion is estimated per object, not per animated vertex. Fine deformation, transparency and moving effects can still produce artifacts. The stronger texture detail and sharpening can increase foliage shimmer; both are adjustable.
 - With the Euphoria Patcher mod 1.8.6 and Oculus 1.8.0, Euphoria's "update available" notice can stop the plain Euphoria pack from compiling (final.fsh, "undefined variable _10"). The `+ DLSS` copy is not affected: Bons DLSS Diet leaves that notice out of it.
 - To use a newer NVIDIA DLSS library, put its `nvngx_dlss.dll` in `config/bons_dlss_diet/`.
 

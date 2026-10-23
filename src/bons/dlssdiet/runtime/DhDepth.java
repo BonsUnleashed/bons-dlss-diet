@@ -13,12 +13,15 @@ import org.joml.Matrix4f;
  * motion vectors use (gbufferProjection, dhProjection).
  */
 final class DhDepth {
-    static final DhDepth NONE = new DhDepth(0, 0, 0, 0, 0, 0, 0);
+    static final DhDepth NONE = new DhDepth(0, 0, 0, 0, 0, 0, 0, null);
 
     final int texture;
     final float mainM22, mainM32, dhM22, dhM32, near, far;
+    /** Distant Horizons' projection of this frame (for the LODs' motion vectors), null without DH */
+    final Matrix4f projection;
 
-    private DhDepth(int texture, float mainM22, float mainM32, float dhM22, float dhM32, float near, float far) {
+    private DhDepth(int texture, float mainM22, float mainM32, float dhM22, float dhM32, float near, float far,
+                    Matrix4f projection) {
         this.texture = texture;
         this.mainM22 = mainM22;
         this.mainM32 = mainM32;
@@ -26,6 +29,7 @@ final class DhDepth {
         this.dhM32 = dhM32;
         this.near = near;
         this.far = far;
+        this.projection = projection;
     }
 
     static DhDepth of(WorldRenderingPipeline pipeline) {
@@ -49,7 +53,7 @@ final class DhDepth {
             if (!(near > 0.0f) || !(far > near) || Float.isInfinite(far)) {
                 return NONE;
             }
-            return new DhDepth(tex, m22, m32, d22, d32, near, far);
+            return new DhDepth(tex, m22, m32, d22, d32, near, far, new Matrix4f(lod));
         } catch (Throwable t) {
             return NONE;
         }

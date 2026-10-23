@@ -3,7 +3,7 @@
   py build.py deps                       fetch NVIDIA's DLSS SDK files and the Khronos Vulkan headers at pinned commits
                                          into third_party/ (every file checked against its Git blob id or SHA-256)
   py build.py native [--jdk HOME]        compile native/bons_dlss.cpp with MSVC into build/native/bons_dlss_diet.dll
-  py build.py jar [--minecraft DIR] [--forge 1.20.1-47.4.16] [--oculus JAR] [--jdk HOME]
+  py build.py jar [--minecraft DIR] [--forge 1.20.1-47.4.28] [--oculus JAR] [--jdk HOME]
                                          compile src/ against an installed Forge client and package the jar
   py build.py all [same options]         the three steps in order
 
@@ -27,10 +27,10 @@ import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 MOD_ID = 'bons_dlss_diet'
 DISPLAY = 'Bons DLSS Diet'
-EPOCH = (2026, 10, 16, 0, 0, 0)
+EPOCH = (2026, 10, 21, 0, 0, 0)
 MC_SRG = '1.20.1-20230612.114412'
 LWJGL = '3.3.1'
 THIRD = HERE / 'third_party'
@@ -256,7 +256,7 @@ def main():
     ap = argparse.ArgumentParser(description='Build Bons DLSS Diet (see the docstring).')
     ap.add_argument('step', choices=('deps', 'native', 'jar', 'all'))
     ap.add_argument('--minecraft', default=os.path.join(os.environ.get('APPDATA', ''), '.minecraft'))
-    ap.add_argument('--forge', default='1.20.1-47.4.16')
+    ap.add_argument('--forge', default='1.20.1-47.4.28')
     ap.add_argument('--oculus', default='')
     ap.add_argument('--jdk', default='')
     a = ap.parse_args()

@@ -14,7 +14,7 @@ import java.util.HexFormat;
  * except {@link #load} must come from the render thread with the OpenGL context current.
  */
 final class NativeDlss {
-    static final int ABI = 2;
+    static final int ABI = 3;
     private static final String RESOURCE = "/natives/windows-x64/bons_dlss_diet.dll";
     private static boolean loaded;
     private static String loadError;
@@ -31,10 +31,19 @@ final class NativeDlss {
     /** timing: GPU timestamp queries for the timing log (off = none issued); lean: hand-off without per-frame barriers. */
     static native void nSetOptions(boolean timing, boolean lean);
 
-    /** dhDepthTex 0 = main depth only; otherwise main/DH projection m22, m32 and the combined depth's near/far. */
+    /**
+     * dhDepthTex 0 = no Distant Horizons; otherwise main/DH projection m22, m32 and the combined depth's near/far
+     * (unifiedDepth: DLSS gets one depth for both). motion: a direct native-order float buffer holding the frame's motion
+     * block (MotionMath), motionFloats used; motionMode 0 = the pack's vectors, 1 = ours, 2 = ours + statistics.
+     * sharp: RCAS strength in the output pass (0 = none).
+     */
     static native int nDispatch(int colorTex, int depthTex, int motionTex, int targetTex, int renderW, int renderH,
                                 int outW, int outH, float jitterX, float jitterY, boolean reset, float frameMs,
-                                int dhDepthTex, float mainM22, float mainM32, float dhM22, float dhM32, float near, float far);
+                                int dhDepthTex, float mainM22, float mainM32, float dhM22, float dhM32, float near, float far,
+                                boolean unifiedDepth, java.nio.ByteBuffer motion, int motionFloats, int motionMode, float sharp);
+
+    /** motion_debug: frames counted, then 5 categories x 12 counters (see bons_dlss.cpp STATS_UINTS); resets them. */
+    static native int[] nTakeMotionStats();
 
     static native void nReleaseFrameResources();
 

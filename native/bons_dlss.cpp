@@ -3,10 +3,12 @@
 // Called from the Minecraft render thread with the GL context current. One Vulkan device on the same GPU as the GL
 // context (device + driver UUID match), four Vulkan images whose memory is imported into GL (EXT_memory_object), two
 // exported binary semaphores (EXT_semaphore) for GPU-side synchronisation in both directions. Per frame:
-//   GL  : ONE compute pass copies colour + depth + motion from the shader pack's textures into the shared images,
-//         flipping them upright for DLSS (motion y negated); signal glDone
+//   GL  : ONE compute pass copies colour + depth from the shader pack's textures into the shared images, flipping them
+//         upright for DLSS, and writes the motion vectors (1.2.0: computed here from depth and the frame's motion block:
+//         camera, Distant Horizons LODs, moving entities and ships, the first-person hand); signal glDone
 //   VK  : acquire (queue family EXTERNAL -> ours), NGX DLSS evaluate, release; wait glDone, signal vkDone
-//   GL  : wait vkDone; ONE compute pass flips DLSS' output straight into the pack's colortex11
+//   GL  : wait vkDone; ONE compute pass flips DLSS' output straight into the pack's colortex11 (1.2.0: with RCAS
+//         sharpening on the way)
 // No CPU waits in the frame path (the command-buffer ring only waits on a fence three frames old).
 // Nothing here is derived from Super Resolution's code; the conventions match its shader-pack interface v3.
 
@@ -31,9 +33,9 @@
 #include <string>
 #include <vector>
 
-#define BONS_ABI 2
+#define BONS_ABI 3
 static const char *PROJECT_ID = "411e618c-c1f8-4e5d-a50e-e3a2ac4c7015";
-static const char *ENGINE_VERSION = "1.1.0";
+static const char *ENGINE_VERSION = "1.2.0";
 
 // ------------------------------------------------------------------------------------------------ log + errors
 
@@ -105,8 +107,11 @@ enum : GLenum {
     GL_TEXTURE_TILING_EXT_ = 0x9580, GL_DEDICATED_MEMORY_OBJECT_EXT_ = 0x9581, GL_OPTIMAL_TILING_EXT_ = 0x9584,
     GL_HANDLE_TYPE_OPAQUE_WIN32_EXT_ = 0x9587, GL_NUM_DEVICE_UUIDS_EXT_ = 0x9596, GL_DEVICE_UUID_EXT_ = 0x9597,
     GL_DRIVER_UUID_EXT_ = 0x9598, GL_LAYOUT_GENERAL_EXT_ = 0x958D, GL_LAYOUT_SHADER_READ_ONLY_EXT_ = 0x9591,
+    // 1.2.0: the per-frame motion block and the motion statistics (shader storage buffers)
+    GL_SHADER_STORAGE_BUFFER_ = 0x90D2, GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS_ = 0x90DD,
 };
 static const GLbitfield GL_ALL_BARRIER_BITS_ = 0xFFFFFFFFu;
+static const GLbitfield GL_DYNAMIC_STORAGE_BIT_ = 0x0100;
 static const GLbitfield GL_TEXTURE_FETCH_BARRIER_BIT_ = 0x8, GL_SHADER_IMAGE_ACCESS_BARRIER_BIT_ = 0x20,
                         GL_FRAMEBUFFER_BARRIER_BIT_ = 0x400, GL_TEXTURE_UPDATE_BARRIER_BIT_ = 0x100;
 
@@ -140,6 +145,13 @@ static const GLbitfield GL_TEXTURE_FETCH_BARRIER_BIT_ = 0x8, GL_SHADER_IMAGE_ACC
     X(void, glProgramUniform1i, (GLuint, GLint, GLint)) \
     X(void, glProgramUniform2f, (GLuint, GLint, float, float)) \
     X(void, glProgramUniform4f, (GLuint, GLint, float, float, float, float)) \
+    X(void, glProgramUniform1f, (GLuint, GLint, float)) \
+    X(void, glCreateBuffers, (GLsizei, GLuint *)) \
+    X(void, glDeleteBuffers, (GLsizei, const GLuint *)) \
+    X(void, glNamedBufferStorage, (GLuint, intptr_t, const void *, GLbitfield)) \
+    X(void, glNamedBufferSubData, (GLuint, intptr_t, intptr_t, const void *)) \
+    X(void, glGetNamedBufferSubData, (GLuint, intptr_t, intptr_t, void *)) \
+    X(void, glBindBufferBase, (GLenum, GLuint, GLuint)) \
     X(void, glCreateTextures, (GLenum, GLsizei, GLuint *)) \
     X(void, glTextureParameteri, (GLuint, GLenum, GLint)) \
     X(void, glGetTextureLevelParameteriv, (GLuint, GLint, GLenum, GLint *)) \
@@ -340,10 +352,18 @@ struct Runtime {
 
     GLuint progIn = 0, progOut = 0;
     GLint progInSize = -1, progOutSize = -1, progInUseDh = -1, progInProj = -1, progInUnified = -1;
+    GLint progInMode = -1, progOutSharp = -1;
     GLuint texBase = 0, imgBase = 0;   // first of our TEX_UNITS texture units / IMG_UNITS image units (the top ones)
     // last values set on our programs' uniforms (set again only when they change)
-    GLint inSize[2] = {-1, -1}, outSize[2] = {-1, -1}, inUseDh = -1;
-    float inProj[4] = {}, inUnified[2] = {};
+    GLint inSize[2] = {-1, -1}, outSize[2] = {-1, -1}, inUseDh = -1, inMode = -1;
+    float inProj[4] = {}, inUnified[2] = {}, outSharp = -1.0f;
+    // 1.2.0 motion block (MOTION_FLOATS floats, written by the mod every frame): one storage buffer per ring slot, bound
+    // to the top storage binding; the statistics buffer (motion_debug) one below it
+    GLuint motionBuf[RING] = {};
+    GLuint statsBuf = 0;
+    GLuint motionBinding = 0, statsBinding = 0;
+    bool statsOn = false;
+    uint64_t statsFrames = 0;
     GLuint glQueries[RING * 4] = {};
     bool glQueriesIssued[RING] = {};
     bool vkTimed[RING] = {};
@@ -431,13 +451,26 @@ static NVSDK_NGX_FeatureDiscoveryInfo discoveryInfo(const NVSDK_NGX_FeatureCommo
 
 // ------------------------------------------------------------------------------------------------ GL programs
 
-static const char *SHADER_IN = R"GLSL(#version 430 core
+// The motion block, written by the mod every frame (bons.dlssdiet.runtime.MotionMath; layout in vec4 units):
+//   0 static world, 4 sky, 8 Distant Horizons LODs: matrices from a pixel's current clip position (unjittered NDC x, y,
+//   depth z, 1) to its previous clip position; 12 current NDC -> camera-relative world (to place a pixel in a body);
+//   16 / 20 right / left first-person arm (hand NDC -> previous hand clip), 24 hand NDC -> hand pose space, 28 / 29 the
+//   arms' pose origins (w = 1: captured this frame); 30 (jitter NDC x, y, body count, flags: 1 DH, 2 hand);
+//   31 (hand depth limit); from 32 on, 10 per moving body (entity or ship), smallest first: 3 rows world -> body box
+//   space, box min, box max, 4 columns of its clip-to-previous-clip matrix, screen rectangle (GL pixels x0 y0 x1 y1).
+static const int MOTION_HEADER_VEC4 = 32, MOTION_BODY_VEC4 = 10, MOTION_MAX_BODIES = 64;
+static const int MOTION_FLOATS = (MOTION_HEADER_VEC4 + MOTION_BODY_VEC4 * MOTION_MAX_BODIES) * 4;
+// motion_debug statistics: 5 categories (static world, body, hand, sky, LOD) x 12 uints: count, |ours - pack| histogram
+// (< 0.01, 0.03, 0.1, 0.3, 1, 3, 10, more render px), max difference (milli-px), pixels that move more than 0.05 px
+static const int STATS_CATEGORIES = 5, STATS_PER = 12, STATS_UINTS = STATS_CATEGORIES * STATS_PER;
+
+static const char *SHADER_IN = R"GLSL(
 // Bons DLSS Diet: shader pack -> DLSS inputs in one pass. GL keeps row 0 at the bottom, DLSS wants it at the top.
 layout(local_size_x = 16, local_size_y = 16) in;
 // texture / image units: set once from the host (the top units, see buildPrograms), never units the game uses
 uniform sampler2D uColor;   // colortex3, render size, LDR
 uniform sampler2D uDepth;   // depthtex0, screen size: the scene fills its lower-left render-size corner
-uniform sampler2D uMotion;  // colortex12, render size, previous uv - current uv
+uniform sampler2D uMotion;  // colortex12, render size, previous uv - current uv: the pack's camera-only vectors
 uniform sampler2D uDhDepth; // Distant Horizons' depth (screen size, lower-left corner), if any
 layout(rgba8) uniform writeonly image2D oColor;
 layout(r32f) uniform writeonly image2D oDepth;
@@ -446,46 +479,151 @@ uniform ivec2 uSize;
 uniform int uUseDh;      // 1: give DLSS one depth for the world AND the LODs (otherwise LODs look like sky to it)
 uniform vec4 uProj;      // main projection m22, m32; DH projection m22, m32 (OpenGL, column-major names)
 uniform vec2 uUnified;   // near (main) and far (DH) of the combined perspective depth
+uniform int uMode;       // 0: the pack's camera-only vectors; 1: ours from the motion block; 2: ours + statistics
+layout(std430, binding = MOTION_BINDING) readonly buffer BonsMotion { vec4 m[]; };
+layout(std430, binding = STATS_BINDING) buffer BonsStats { uint st[]; };
+shared uint sBodies[2];  // bodies whose screen rectangle touches this 16 x 16 tile (bit i = body i, smallest first)
+
+mat4 M4(int i) { return mat4(m[i], m[i + 1], m[i + 2], m[i + 3]); }
+
+// previous uv - current uv of a pixel at clip position n (unjittered NDC, w = 1) that matrix k reprojects
+vec2 motion(mat4 k, vec4 n) {
+    vec4 c = k * n;
+    if (c.w <= 1.0e-6) return vec2(0.0);   // behind the camera last frame: there is no history to point at
+    return (c.xy / c.w - n.xy) * 0.5;
+}
+
+void stat(int cat, vec2 ours, vec2 pack) {
+    vec2 px = vec2(uSize);
+    float diff = length((ours - pack) * px);
+    int o = cat * 12;
+    atomicAdd(st[o], 1u);
+    int b = diff < 0.01 ? 0 : diff < 0.03 ? 1 : diff < 0.1 ? 2 : diff < 0.3 ? 3 : diff < 1.0 ? 4 : diff < 3.0 ? 5 : diff < 10.0 ? 6 : 7;
+    atomicAdd(st[o + 1 + b], 1u);
+    atomicMax(st[o + 9], uint(min(diff, 4.0e6) * 1000.0));
+    if (length(ours * px) > 0.05) atomicAdd(st[o + 10], 1u);
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    vec4 par = uMode != 0 ? m[30] : vec4(0.0);
+    int bodies = int(par.z);
+    uint t = gl_LocalInvocationIndex;
+    if (t < 2u) sBodies[t] = 0u;
+    barrier();
+    if (int(t) < bodies) {
+        // this tile in the pack's GL rows (DLSS row p.y is GL row size.y - 1 - p.y); body rectangles are GL pixels
+        vec4 r = m[32 + int(t) * 10 + 9];
+        float x0 = float(gl_WorkGroupID.x * 16u), y1 = float(uSize.y) - float(gl_WorkGroupID.y * 16u);
+        if (r.x <= x0 + 16.0 && r.z >= x0 && r.y <= y1 && r.w >= y1 - 16.0) atomicOr(sBodies[t >> 5], 1u << (t & 31u));
+    }
+    barrier();
     if (p.x >= uSize.x || p.y >= uSize.y) return;
     ivec2 s = ivec2(p.x, uSize.y - 1 - p.y);
     imageStore(oColor, p, texelFetch(uColor, s, 0));
     float d = texelFetch(uDepth, s, 0).r;
+    int flags = int(par.w);
+    float dhd = 1.0;
+    if (d >= 1.0 && (uUseDh != 0 || (flags & 1) != 0)) dhd = texelFetch(uDhDepth, s, 0).r;
+    float outD = d;
     if (uUseDh != 0) {
         // view distance from whichever depth holds geometry, then one perspective depth over near .. DH far:
         // for nearby blocks practically the main depth, and LOD terrain keeps its order instead of reading as sky
         float dist = -1.0;
-        if (d < 1.0) {
-            dist = uProj.y / (d * 2.0 - 1.0 + uProj.x);
-        } else {
-            float dh = texelFetch(uDhDepth, s, 0).r;
-            if (dh < 1.0) dist = uProj.w / (dh * 2.0 - 1.0 + uProj.z);
-        }
-        d = dist > 0.0 ? clamp(uUnified.y / (uUnified.y - uUnified.x) * (1.0 - uUnified.x / dist), 0.0, 1.0) : 1.0;
+        if (d < 1.0) dist = uProj.y / (d * 2.0 - 1.0 + uProj.x);
+        else if (dhd < 1.0) dist = uProj.w / (dhd * 2.0 - 1.0 + uProj.z);
+        outD = dist > 0.0 ? clamp(uUnified.y / (uUnified.y - uUnified.x) * (1.0 - uUnified.x / dist), 0.0, 1.0) : 1.0;
     }
-    imageStore(oDepth, p, vec4(d, 0.0, 0.0, 0.0));
-    vec2 mv = texelFetch(uMotion, s, 0).rg;
+    imageStore(oDepth, p, vec4(outD, 0.0, 0.0, 0.0));
+    vec2 pack = texelFetch(uMotion, s, 0).rg;
+    vec2 mv = pack;
+    if (uMode != 0) {
+        vec2 n2 = (vec2(s) + 0.5) / vec2(uSize) * 2.0 - 1.0 - par.xy;   // this pixel without the frame's jitter
+        int cat;
+        if (d < m[31].x) {
+            // the first-person hand (Oculus draws it at depth 0.4375 .. 0.5625): the nearer arm's pose change
+            cat = 2;
+            mv = vec2(0.0);
+            if ((flags & 2) != 0) {
+                vec4 n = vec4(n2, d * 2.0 - 1.0, 1.0);
+                vec4 q = M4(24) * n;
+                vec3 pose = q.xyz / q.w;
+                vec4 oR = m[28], oL = m[29];
+                bool right = oR.w > 0.5 && (oL.w < 0.5 || distance(pose, oR.xyz) <= distance(pose, oL.xyz));
+                if (right || oL.w > 0.5) mv = motion(M4(right ? 16 : 20), n);
+            }
+        } else if (d >= 1.0) {
+            if (dhd < 1.0) { cat = 4; mv = motion(M4(8), vec4(n2, dhd * 2.0 - 1.0, 1.0)); }
+            else { cat = 3; mv = motion(M4(4), vec4(n2, 1.0, 1.0)); }
+        } else {
+            vec4 n = vec4(n2, d * 2.0 - 1.0, 1.0);
+            int k = 0;
+            uint b0 = sBodies[0], b1 = sBodies[1];
+            if ((b0 | b1) != 0u) {
+                vec4 wp = M4(12) * n;
+                vec4 w = vec4(wp.xyz / wp.w, 1.0);   // camera-relative world position of this pixel
+                for (int word = 0; word < 2 && k == 0; ++word) {
+                    uint bits = word == 0 ? b0 : b1;
+                    while (bits != 0u && k == 0) {
+                        int i = findLSB(bits) + word * 32;
+                        bits &= bits - 1u;
+                        int o = 32 + i * 10;
+                        vec3 l = vec3(dot(m[o], w), dot(m[o + 1], w), dot(m[o + 2], w));
+                        if (all(greaterThanEqual(l, m[o + 3].xyz)) && all(lessThanEqual(l, m[o + 4].xyz))) k = o + 5;
+                    }
+                }
+            }
+            cat = k == 0 ? 0 : 1;
+            mv = motion(M4(k), n);
+        }
+        if (uMode == 2) stat(cat, mv, pack);
+    }
     imageStore(oMotion, p, vec4(mv.x, -mv.y, 0.0, 0.0));
 }
 )GLSL";
 
-static const char *SHADER_OUT = R"GLSL(#version 430 core
-// Bons DLSS Diet: DLSS output (row 0 at the top) -> the pack's colortex11 (row 0 at the bottom), one pass.
+// RCAS: AMD FidelityFX Super Resolution 1 "Robust Contrast Adaptive Sharpening" (MIT licence, (c) Advanced Micro Devices;
+// re-implemented from the published algorithm with its noise removal): sharpens by at most what keeps every channel inside
+// the neighbourhood's range, so edges get no halos and flat noise is left alone.
+static const char *SHADER_OUT = R"GLSL(
+// Bons DLSS Diet: DLSS output (row 0 at the top) -> the pack's colortex11 (row 0 at the bottom), one pass, sharpened
 layout(local_size_x = 16, local_size_y = 16) in;
 uniform sampler2D uUpscaled;
 layout(rgba8) uniform writeonly image2D oTarget;
 uniform ivec2 uSize;
+uniform float uSharp;   // RCAS strength exp2(-stops); 0 = plain copy
+vec3 at(ivec2 q) { return texelFetch(uUpscaled, clamp(q, ivec2(0), uSize - 1), 0).rgb; }
+float luma2(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= uSize.x || p.y >= uSize.y) return;
-    imageStore(oTarget, p, texelFetch(uUpscaled, ivec2(p.x, uSize.y - 1 - p.y), 0));
+    ivec2 q = ivec2(p.x, uSize.y - 1 - p.y);
+    vec4 c = texelFetch(uUpscaled, q, 0);
+    if (uSharp > 0.0) {
+        vec3 b = at(q + ivec2(0, -1)), d = at(q + ivec2(-1, 0)), e = c.rgb, f = at(q + ivec2(1, 0)), h = at(q + ivec2(0, 1));
+        float bL = luma2(b), dL = luma2(d), eL = luma2(e), fL = luma2(f), hL = luma2(h);
+        float nz = 0.25 * (bL + dL + fL + hL) - eL;
+        float range = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);
+        nz = 1.0 - 0.5 * clamp(abs(nz) / max(range, 1.0e-5), 0.0, 1.0);
+        vec3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
+        vec3 hitMin = mn4 / max(4.0 * mx4, vec3(1.0e-5));
+        vec3 hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, vec3(-1.0e-5));
+        vec3 lobe3 = max(-hitMin, hitMax);
+        float lobe = max(-0.1875, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * uSharp * nz;
+        c.rgb = clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
+    }
+    imageStore(oTarget, p, c);
 }
 )GLSL";
 
-static GLuint buildProgram(const char *source, const char *what) {
+static GLuint buildProgram(const char *body, const char *what) {
+    // the storage bindings are the top ones of this context (known only at run time)
+    char head[160];
+    std::snprintf(head, sizeof(head), "#version 430 core\n#define MOTION_BINDING %u\n#define STATS_BINDING %u\n",
+            rt.motionBinding, rt.statsBinding);
+    const char *parts[2] = {head, body};
     GLuint sh = gl.glCreateShader(GL_COMPUTE_SHADER_);
-    gl.glShaderSource(sh, 1, &source, nullptr);
+    gl.glShaderSource(sh, 2, parts, nullptr);
     gl.glCompileShader(sh);
     GLint ok = 0;
     gl.glGetShaderiv(sh, GL_COMPILE_STATUS_, &ok);
@@ -973,6 +1111,8 @@ static void shutdownAll() {
     if (wglGetCurrentContext() && gl.glDeleteProgram) {
         if (rt.progIn) gl.glDeleteProgram(rt.progIn);
         if (rt.progOut) gl.glDeleteProgram(rt.progOut);
+        if (rt.motionBuf[0]) gl.glDeleteBuffers(RING, rt.motionBuf);
+        if (rt.statsBuf) gl.glDeleteBuffers(1, &rt.statsBuf);
         if (rt.glQueries[0]) gl.glDeleteQueries(RING * 4, rt.glQueries);
         if (rt.glSemGlDone) gl.glDeleteSemaphoresEXT(1, &rt.glSemGlDone);
         if (rt.glSemVkDone) gl.glDeleteSemaphoresEXT(1, &rt.glSemVkDone);
@@ -1042,6 +1182,21 @@ static int initAll() {
 
     if ((e = createSemaphore(rt.semGlDone, rt.glSemGlDone))) return e;
     if ((e = createSemaphore(rt.semVkDone, rt.glSemVkDone))) return e;
+    // the motion block and the statistics live in storage buffers on the TOP two bindings (packs and Oculus count up
+    // from 0, like texture units); bound right before our pass, nothing else is touched
+    GLint maxSsbo = 0;
+    gl.glGetIntegerv(GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS_, &maxSsbo);
+    if (maxSsbo < 8) return fail(43, "too few shader storage buffer bindings (%d)", maxSsbo);
+    rt.motionBinding = (GLuint) (maxSsbo - 1);
+    rt.statsBinding = (GLuint) (maxSsbo - 2);
+    clearGlErrors();
+    gl.glCreateBuffers(RING, rt.motionBuf);
+    std::vector<float> zeros(MOTION_FLOATS, 0.0f);
+    for (int i = 0; i < RING; ++i)
+        gl.glNamedBufferStorage(rt.motionBuf[i], (intptr_t) (MOTION_FLOATS * sizeof(float)), zeros.data(), GL_DYNAMIC_STORAGE_BIT_);
+    gl.glCreateBuffers(1, &rt.statsBuf);
+    gl.glNamedBufferStorage(rt.statsBuf, (intptr_t) (STATS_UINTS * sizeof(uint32_t)), zeros.data(), GL_DYNAMIC_STORAGE_BIT_);
+    if (gl.glGetError() != GL_NO_ERROR_) return fail(44, "could not create the motion buffers");
     rt.progIn = buildProgram(SHADER_IN, "input");
     if (!rt.progIn) return 45;
     rt.progOut = buildProgram(SHADER_OUT, "output");
@@ -1050,7 +1205,9 @@ static int initAll() {
     rt.progInUseDh = gl.glGetUniformLocation(rt.progIn, "uUseDh");
     rt.progInProj = gl.glGetUniformLocation(rt.progIn, "uProj");
     rt.progInUnified = gl.glGetUniformLocation(rt.progIn, "uUnified");
+    rt.progInMode = gl.glGetUniformLocation(rt.progIn, "uMode");
     rt.progOutSize = gl.glGetUniformLocation(rt.progOut, "uSize");
+    rt.progOutSharp = gl.glGetUniformLocation(rt.progOut, "uSharp");
     // our units: the top texture units (GL 4.5 guarantees at least 80 combined) and the top image units (at least 8)
     GLint maxTex = 0, maxImg = 0;
     gl.glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS_, &maxTex);
@@ -1068,8 +1225,8 @@ static int initAll() {
     gl.glProgramUniform1i(rt.progOut, gl.glGetUniformLocation(rt.progOut, "uUpscaled"), (GLint) rt.texBase);
     gl.glProgramUniform1i(rt.progOut, gl.glGetUniformLocation(rt.progOut, "oTarget"), (GLint) rt.imgBase);
     if (gl.glGetError() != GL_NO_ERROR_) return fail(48, "could not set our programs' texture/image units");
-    logf("our passes use texture units %u-%u and image units %u-%u", rt.texBase, rt.texBase + TEX_UNITS - 1, rt.imgBase,
-            rt.imgBase + IMG_UNITS - 1);
+    logf("our passes use texture units %u-%u, image units %u-%u and storage bindings %u-%u", rt.texBase,
+            rt.texBase + TEX_UNITS - 1, rt.imgBase, rt.imgBase + IMG_UNITS - 1, rt.statsBinding, rt.motionBinding);
     gl.glGenQueries(RING * 4, rt.glQueries);
     rt.ready = true;
     logf("DLSS available on %s (driver %u.%u)", rt.gpuName, rt.driverVersion >> 22, (rt.driverVersion >> 14) & 0xff);
@@ -1116,10 +1273,13 @@ static VkImageMemoryBarrier ownership(const SharedImage &s, bool acquire, VkImag
     return b;
 }
 
-// dh: Distant Horizons' depth texture (0 = none / not wanted); proj = main m22, m32, DH m22, m32; unified = near, far
+// dh: Distant Horizons' depth texture (0 = none); proj = main m22, m32, DH m22, m32; unified = near, far; unifiedDepth:
+// hand DLSS one depth for the world and the LODs. block: the frame's motion block (see MOTION_FLOATS), motionMode 0 =
+// the pack's camera-only vectors, 1 = ours from the block, 2 = ours + statistics. sharp: RCAS strength (0 = off).
 static int dispatchFrame(GLuint colorTex, GLuint depthTex, GLuint motionTex, GLuint targetTex, uint32_t rw, uint32_t rh,
                          uint32_t ow, uint32_t oh, float jx, float jy, bool reset, float frameMs, GLuint dhDepthTex,
-                         const float *proj, const float *unified) {
+                         const float *proj, const float *unified, bool unifiedDepth, const float *block, int motionFloats,
+                         int motionMode, float sharp) {
     if (!rt.ready) return fail(80, "runtime not initialised");
     if (wglGetCurrentContext() != rt.glContext || GetCurrentThreadId() != rt.renderThread)
         return fail(81, "dispatch from another thread or OpenGL context");
@@ -1150,7 +1310,7 @@ static int dispatchFrame(GLuint colorTex, GLuint depthTex, GLuint motionTex, GLu
         rt.inSize[1] = (GLint) rh;
         gl.glProgramUniform2i(rt.progIn, rt.progInSize, (GLint) rw, (GLint) rh);
     }
-    bool useDh = dhDepthTex != 0 && proj && unified && unified[1] > unified[0] && unified[0] > 0.0f;
+    bool useDh = unifiedDepth && dhDepthTex != 0 && proj && unified && unified[1] > unified[0] && unified[0] > 0.0f;
     if (rt.inUseDh != (useDh ? 1 : 0)) {
         rt.inUseDh = useDh ? 1 : 0;
         gl.glProgramUniform1i(rt.progIn, rt.progInUseDh, rt.inUseDh);
@@ -1161,14 +1321,28 @@ static int dispatchFrame(GLuint colorTex, GLuint depthTex, GLuint motionTex, GLu
         gl.glProgramUniform4f(rt.progIn, rt.progInProj, proj[0], proj[1], proj[2], proj[3]);
         gl.glProgramUniform2f(rt.progIn, rt.progInUnified, unified[0], unified[1]);
     }
+    // the motion block of this frame into this ring slot's buffer (its last use was RING frames ago)
+    int mode = (block && motionFloats >= MOTION_HEADER_VEC4 * 4) ? (motionMode == 2 ? 2 : motionMode == 1 ? 1 : 0) : 0;
+    if (mode) {
+        int n = motionFloats < MOTION_FLOATS ? motionFloats : MOTION_FLOATS;
+        gl.glNamedBufferSubData(rt.motionBuf[slot], 0, (intptr_t) (n * sizeof(float)), block);
+    }
+    if (rt.inMode != mode) {
+        rt.inMode = mode;
+        gl.glProgramUniform1i(rt.progIn, rt.progInMode, mode);
+    }
+    rt.statsOn = mode == 2;
+    gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER_, rt.motionBinding, rt.motionBuf[slot]);
+    gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER_, rt.statsBinding, rt.statsBuf);
     bindTex(0, colorTex);
     bindTex(1, depthTex);
     bindTex(2, motionTex);
-    bindTex(3, useDh ? dhDepthTex : depthTex);   // never leave the sampler without a texture
+    bindTex(3, dhDepthTex ? dhDepthTex : depthTex);   // never leave the sampler without a texture
     bindImage(0, rt.img[IMG_COLOR].glTexture, GL_RGBA8_);
     bindImage(1, rt.img[IMG_DEPTH].glTexture, GL_R32F_);
     bindImage(2, rt.img[IMG_MOTION].glTexture, GL_RG16F_);
     gl.glDispatchCompute((rw + 15) / 16, (rh + 15) / 16, 1);
+    if (mode == 2) rt.statsFrames++;
     gl.glMemoryBarrier(GL_ALL_BARRIER_BITS_);
     if (sample) gl.glQueryCounter(rt.glQueries[slot * 4 + 1], GL_TIMESTAMP_);
 
@@ -1265,6 +1439,11 @@ static int dispatchFrame(GLuint colorTex, GLuint depthTex, GLuint motionTex, GLu
             rt.outSize[1] = (GLint) oh;
             gl.glProgramUniform2i(rt.progOut, rt.progOutSize, (GLint) ow, (GLint) oh);
         }
+        float s = sharp > 0.0f ? (sharp > 1.0f ? 1.0f : sharp) : 0.0f;
+        if (rt.outSharp != s) {
+            rt.outSharp = s;
+            gl.glProgramUniform1f(rt.progOut, rt.progOutSharp, s);
+        }
         bindTex(0, rt.img[IMG_OUTPUT].glTexture);
         bindImage(0, targetTex, GL_RGBA8_);
         gl.glDispatchCompute((ow + 15) / 16, (oh + 15) / 16, 1);
@@ -1313,9 +1492,11 @@ __declspec(dllexport) int bons_c_init(const wchar_t *dataDir, const wchar_t *dls
 __declspec(dllexport) int bons_c_dispatch(unsigned colorTex, unsigned depthTex, unsigned motionTex, unsigned targetTex,
                                           int renderW, int renderH, int outW, int outH, float jitterX, float jitterY,
                                           int reset, float frameMs, unsigned dhDepthTex, const float *proj,
-                                          const float *unified) {
+                                          const float *unified, int unifiedDepth, const float *motion, int motionFloats,
+                                          int motionMode, float sharp) {
     return dispatchFrame(colorTex, depthTex, motionTex, targetTex, (uint32_t) renderW, (uint32_t) renderH, (uint32_t) outW,
-            (uint32_t) outH, jitterX, jitterY, reset != 0, frameMs, dhDepthTex, proj, unified);
+            (uint32_t) outH, jitterX, jitterY, reset != 0, frameMs, dhDepthTex, proj, unified, unifiedDepth != 0, motion,
+            motionFloats, motionMode, sharp);
 }
 
 __declspec(dllexport) void bons_c_shutdown() { shutdownAll(); }
@@ -1365,6 +1546,24 @@ __declspec(dllexport) void bons_c_take_stats(double *out) { takeStats(out); }
 
 __declspec(dllexport) void bons_c_set_options(int timing, int lean) { setOptions(timing != 0, lean != 0); }
 
+// motion_debug: out[STATS_UINTS + 1] = frames counted, then the per-category counters (see STATS_UINTS); zeroes them.
+// Reads the buffer back synchronously: debug only, never in the normal frame path.
+static void takeMotionStats(uint32_t *out) {
+    out[0] = (uint32_t) rt.statsFrames;
+    rt.statsFrames = 0;
+    if (!rt.statsBuf) { std::memset(out + 1, 0, STATS_UINTS * sizeof(uint32_t)); return; }
+    gl.glGetNamedBufferSubData(rt.statsBuf, 0, (intptr_t) (STATS_UINTS * sizeof(uint32_t)), out + 1);
+    static const uint32_t zero[STATS_UINTS] = {};
+    gl.glNamedBufferSubData(rt.statsBuf, 0, (intptr_t) sizeof(zero), zero);
+}
+
+__declspec(dllexport) int bons_c_take_motion_stats(uint32_t *out) { takeMotionStats(out); return STATS_UINTS + 1; }
+
+// harness only: the OpenGL names of the shared images (colour, depth, motion, output), to read back what DLSS got
+__declspec(dllexport) void bons_c_debug_textures(unsigned *out) {
+    for (int i = 0; i < IMAGE_COUNT; ++i) out[i] = rt.img[i].glTexture;
+}
+
 }  // extern "C"
 
 // ------------------------------------------------------------------------------------------------ JNI
@@ -1403,15 +1602,33 @@ JNIEXPORT jint JNICALL Java_bons_dlssdiet_runtime_NativeDlss_nSetMode(JNIEnv *, 
     return 0;
 }
 
-JNIEXPORT jint JNICALL Java_bons_dlssdiet_runtime_NativeDlss_nDispatch(JNIEnv *, jclass, jint colorTex, jint depthTex,
+// motion: a direct buffer of native-order floats (the mod's motion block, reused every frame), motionFloats used of it
+JNIEXPORT jint JNICALL Java_bons_dlssdiet_runtime_NativeDlss_nDispatch(JNIEnv *env, jclass, jint colorTex, jint depthTex,
         jint motionTex, jint targetTex, jint renderW, jint renderH, jint outW, jint outH, jfloat jitterX, jfloat jitterY,
         jboolean reset, jfloat frameMs, jint dhDepthTex, jfloat mainM22, jfloat mainM32, jfloat dhM22, jfloat dhM32,
-        jfloat nearPlane, jfloat farPlane) {
+        jfloat nearPlane, jfloat farPlane, jboolean unifiedDepth, jobject motion, jint motionFloats, jint motionMode,
+        jfloat sharp) {
     float proj[4] = {mainM22, mainM32, dhM22, dhM32};
     float unified[2] = {nearPlane, farPlane};
+    const float *block = nullptr;
+    if (motion && motionMode != 0) {
+        block = static_cast<const float *>(env->GetDirectBufferAddress(motion));
+        jlong cap = env->GetDirectBufferCapacity(motion);
+        if (!block || cap < (jlong) motionFloats * (jlong) sizeof(float)) block = nullptr;
+    }
     return dispatchFrame((GLuint) colorTex, (GLuint) depthTex, (GLuint) motionTex, (GLuint) targetTex, (uint32_t) renderW,
             (uint32_t) renderH, (uint32_t) outW, (uint32_t) outH, jitterX, jitterY, reset == JNI_TRUE, frameMs,
-            (GLuint) dhDepthTex, proj, unified);
+            (GLuint) dhDepthTex, proj, unified, unifiedDepth == JNI_TRUE, block, block ? motionFloats : 0,
+            block ? motionMode : 0, sharp);
+}
+
+// See takeMotionStats for the layout (frames, then the counters); synchronous read-back, motion_debug only.
+JNIEXPORT jintArray JNICALL Java_bons_dlssdiet_runtime_NativeDlss_nTakeMotionStats(JNIEnv *env, jclass) {
+    uint32_t v[STATS_UINTS + 1];
+    takeMotionStats(v);
+    jintArray a = env->NewIntArray(STATS_UINTS + 1);
+    if (a) env->SetIntArrayRegion(a, 0, STATS_UINTS + 1, reinterpret_cast<const jint *>(v));
+    return a;
 }
 
 JNIEXPORT void JNICALL Java_bons_dlssdiet_runtime_NativeDlss_nSetOptions(JNIEnv *, jclass, jboolean timing, jboolean lean) {

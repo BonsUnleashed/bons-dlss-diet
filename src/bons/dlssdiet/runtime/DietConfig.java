@@ -39,8 +39,18 @@ public final class DietConfig {
             + "dlss_dll_dir=\n"
             + "# log the GPU time of the DLSS passes every N seconds (0 = off)\n"
             + "timing_log_seconds=0\n"
-            + "# give DLSS the depth of Distant Horizons' LODs too (true/false; experimental)\n"
+            + "# give DLSS the depth of Distant Horizons' LODs too (true/false)\n"
             + "dh_depth=false\n"
+            + "# motion vectors DLSS gets: full (camera + moving mobs, players, items, vehicles, Valkyrien Skies ships and\n"
+            + "# your first-person hand), camera (the camera only, like 1.1.0 but exact), pack (the shader pack's own)\n"
+            + "motion=full\n"
+            + "# sharpening of the DLSS image: rcas (contrast adaptive: crisp, no halos), pack (the shader pack's own) or off\n"
+            + "sharpening=rcas\n"
+            + "# rcas strength from 0.0 (light) to 1.0 (strongest)\n"
+            + "sharpness=0.5\n"
+            + "# texture detail: mip bias added to log2(render / screen size); NVIDIA's DLSS guide recommends -1.0\n"
+            + "# (closer to 0 = softer distant textures with less shimmer)\n"
+            + "mip_bias=-1.0\n"
             + "# OpenGL <-> Vulkan hand-off: strict (ownership transfers every frame) or lean (images stay in one layout)\n"
             + "interop=strict\n"
             + "# Forge's early loading window costs about 15 % FPS with Embeddium on NVIDIA cards (it opens the OpenGL\n"
@@ -57,11 +67,45 @@ public final class DietConfig {
     public final boolean dhDepth;
     public final boolean leanInterop;
     public final boolean earlyWindowOff;
+    /** 0 = the pack's own motion vectors, 1 = ours (camera, LODs, bodies, hand), 2 = ours + statistics (motion_debug) */
+    public final int motionMode;
+    public final boolean motionEntities, motionShips, motionHand, motionItems;
+    /** RCAS strength exp2(-stops) for the native output pass, 0 = no RCAS */
+    public final float rcas;
+    /** the pack's own sharpening share (SR_SHARPEN_MULT), null = the pack's default */
+    public final String packSharpen;
+    /** SR_MIP_BIAS_EXTRA for the pack, null = the pack's default */
+    public final String mipBias;
 
     private DietConfig(Properties p) {
         dhDepth = "true".equalsIgnoreCase(p.getProperty("dh_depth", "false").trim());
         leanInterop = "lean".equalsIgnoreCase(p.getProperty("interop", "strict").trim());
         earlyWindowOff = !"keep".equalsIgnoreCase(p.getProperty("forge_early_window", "off").trim());
+        String motion = p.getProperty("motion", "full").trim().toLowerCase(Locale.ROOT);
+        boolean debug = "true".equalsIgnoreCase(p.getProperty("motion_debug", "false").trim());
+        boolean pack = motion.equals("pack");
+        motionMode = pack ? 0 : debug ? 2 : 1;
+        boolean full = !pack && !motion.equals("camera");
+        motionEntities = full && !"false".equalsIgnoreCase(p.getProperty("motion_entities", "true").trim());
+        motionShips = full && !"false".equalsIgnoreCase(p.getProperty("motion_ships", "true").trim());
+        motionHand = full && !"false".equalsIgnoreCase(p.getProperty("motion_hand", "true").trim());
+        // held items as their own boxes (swinging weapons, Better Combat's first-person player model)
+        motionItems = full && !"false".equalsIgnoreCase(p.getProperty("motion_items", "true").trim());
+        String sharpening = p.getProperty("sharpening", "rcas").trim().toLowerCase(Locale.ROOT);
+        float sharpness = number(p.getProperty("sharpness", "0.5"), 0.5f, 0.0f, 1.0f);
+        if (sharpening.equals("pack")) {
+            rcas = 0.0f;
+            packSharpen = null;
+        } else if (sharpening.equals("off")) {
+            rcas = 0.0f;
+            packSharpen = "0.0";
+        } else {
+            // FSR's mapping: strength 1 = 0 stops (the most), 0 = 2 stops
+            rcas = (float) Math.pow(2.0, -2.0 * (1.0 - sharpness));
+            packSharpen = "0.0";
+        }
+        String bias = p.getProperty("mip_bias", "-1.0").trim();
+        mipBias = bias.equalsIgnoreCase("pack") ? null : Float.toString(number(bias, -1.0f, -3.0f, 1.0f));
         Mode m;
         try {
             m = Mode.valueOf(p.getProperty("mode", "quality").trim().toUpperCase(Locale.ROOT));
@@ -88,6 +132,15 @@ public final class DietConfig {
             t = 0;
         }
         timingLogSeconds = Math.max(0, t);
+    }
+
+    private static float number(String s, float fallback, float min, float max) {
+        try {
+            float v = Float.parseFloat(s.trim());
+            return Float.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 
     public static DietConfig load(Path file) {

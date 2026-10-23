@@ -8,7 +8,11 @@
     "CommonUniformsMixin",
     "CompositeRendererMixin",
     "IrisLoadMixin",
-    "WindowMixin"
+    "WindowMixin",
+    "ItemInHandRendererMixin",
+    "ItemRendererMixin",
+    "LevelRendererMixin",
+    "PlayerRendererMixin"
   ],
   "injectors": {
     "defaultRequire": 1

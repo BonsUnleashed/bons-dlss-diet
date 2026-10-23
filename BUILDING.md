@@ -7,7 +7,7 @@ You need:
 - Windows 64-bit with the Visual Studio Build Tools (the "Desktop development with C++" workload, MSVC x64).
 - A JDK 17 or newer (`javac` on the PATH, or pass `--jdk` with the JDK's home folder).
 - Python 3.11 or newer.
-- A Minecraft launcher installation with Forge 1.20.1-47.4.16 and Oculus 1.8.0 installed (the script reads `libraries/` and `mods/oculus-mc1.20.1-1.8.0.jar` from it). Any 47.4.x works; pass `--forge` for another version.
+- A Minecraft launcher installation with Forge 1.20.1-47.4.28 and Oculus 1.8.0 installed (the script reads `libraries/` and `mods/oculus-mc1.20.1-1.8.0.jar` from it). Any 47.4.x works; pass `--forge` for another version.
 
 Build:
 

@@ -25,3 +25,7 @@ The native library is compiled against the Khronos Vulkan headers (Apache-2.0 / 
 ## Minecraft Forge
 
 Minecraft Forge is LGPL-2.1; the mod is built against its published API.
+
+## RCAS sharpening
+
+The output pass implements AMD FidelityFX FSR 1's Robust Contrast Adaptive Sharpening (RCAS) algorithm, written anew for this mod. FidelityFX FSR is MIT licensed, Copyright (c) Advanced Micro Devices, Inc.
