@@ -44,6 +44,9 @@ public final class BonsDlssDiet {
     private static final Pattern SHADER_PACK_RX = Pattern.compile("(?m)^shaderPack=(.*)$");
 
     private final List<String> generatedThisStart = new ArrayList<>();
+    /** Packs whose copy was found up to date in this start, with the signature they had then. */
+    private final java.util.Map<String, String> settled = new java.util.HashMap<>();
+    private final java.util.concurrent.CountDownLatch startPass = new java.util.concurrent.CountDownLatch(1);
     private boolean firstScreenSeen = false;
     private boolean reloadDone = false;
 
@@ -53,12 +56,27 @@ public final class BonsDlssDiet {
         }
         boolean sr = net.minecraftforge.fml.ModList.get().isLoaded("super_resolution");
         LOG.info("Bons DLSS Diet: DLSS runs {}", sr ? "through the Super Resolution mod (installed)" : "in this mod (built-in runtime)");
-        run("start");
+        // Since 1.2.1 on a thread of its own: Oculus has loaded its pack before any mod constructs, so nothing waits for this
+        // pass before the next one ("load complete"), and that one cannot begin before this one is done (run is synchronized).
+        Thread first = new Thread(() -> {
+            try {
+                run("start");
+            } finally {
+                startPass.countDown();
+            }
+        }, "Bons DLSS Diet start pass");
+        first.setDaemon(true);
+        first.start();
         FMLJavaModLoadingContext.get().getModEventBus().addListener(this::onLoadComplete);
         MinecraftForge.EVENT_BUS.addListener(this::onScreen);
     }
 
     private void onLoadComplete(FMLLoadCompleteEvent event) {
+        try {
+            startPass.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         run("load complete");
         event.enqueueWork(this::maybeReloadOculus);
     }
@@ -79,8 +97,11 @@ public final class BonsDlssDiet {
 
     /** One pass over the shaderpacks folder. Never throws out of the mod. */
     synchronized void run(String when) {
+        pass(FMLPaths.GAMEDIR.get().resolve("shaderpacks"), when);
+    }
+
+    synchronized void pass(Path shaderpacks, String when) {
         try {
-            Path shaderpacks = FMLPaths.GAMEDIR.get().resolve("shaderpacks");
             if (!Files.isDirectory(shaderpacks)) {
                 return;
             }
@@ -112,8 +133,18 @@ public final class BonsDlssDiet {
         String targetName = name + DietPatcher.SUFFIX;
         Path target = shaderpacks.resolve(targetName);
         try {
-            LinkedHashMap<String, byte[]> pack = DietPatcher.readPack(source);
-            String why = DietPatcher.unsupportedReason(name, pack);
+            // Since 1.2.1: whether a pack is one of ours is asked before it is read. Reading every file of every Complementary
+            // copy, three times in each start of the game, took seconds (a copy with own programs for each world has over 2,000).
+            String seen = Files.isDirectory(source) ? signature(source, target) : null;
+            if (seen != null && seen.equals(settled.get(name))) {
+                return;                                       // nothing changed since the last pass of this start
+            }
+            String why = quickReason(source, name);
+            LinkedHashMap<String, byte[]> pack = null;
+            if (why == null) {
+                pack = DietPatcher.readPack(source);
+                why = DietPatcher.unsupportedReason(name, pack);
+            }
             if (why != null) {
                 if ("start".equals(when)) {
                     LOG.info("Bons DLSS Diet: left \"{}\" alone: {}", name, why);
@@ -133,6 +164,9 @@ public final class BonsDlssDiet {
                 if (marker.equals(Files.readString(m, StandardCharsets.UTF_8))) {
                     if ("start".equals(when)) {
                         LOG.info("Bons DLSS Diet: \"{}\" is up to date", targetName);
+                    }
+                    if (seen != null) {
+                        settled.put(name, seen);
                     }
                     return;
                 }
@@ -156,6 +190,35 @@ public final class BonsDlssDiet {
         } catch (IOException e) {
             LOG.warn("Bons DLSS Diet: could not write \"{}\": {}", targetName, e.toString());
         }
+    }
+
+    /** DietPatcher.unsupportedReason's answer from the pack's file names alone; null when the pack has to be read. */
+    static String quickReason(Path source, String name) {
+        if (Files.isDirectory(source)) {
+            return DietPatcher.unsupportedReason(name, rel -> Files.isRegularFile(source.resolve(rel)));
+        }
+        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(source.toFile())) {
+            return DietPatcher.unsupportedReason(name, rel -> zip.getEntry(rel) != null);
+        } catch (IOException e) {
+            return null;                                      // a damaged zip: the full read decides, as before
+        }
+    }
+
+    /** Names, sizes and times of the pack's files and of our copy's marker (a folder walk opens no file). */
+    private static String signature(Path source, Path target) throws IOException {
+        StringBuilder b = new StringBuilder();
+        Files.walkFileTree(source, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                b.append(source.relativize(file)).append('\0').append(attrs.size()).append('\0').append(attrs.lastModifiedTime()).append('\n');
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        Path marker = target.resolve(DietPatcher.MARKER_FILE);
+        if (!Files.isRegularFile(marker)) {
+            return null;
+        }
+        return b.append(Files.size(marker)).append('\0').append(Files.getLastModifiedTime(marker)).toString();
     }
 
     private static String marker(String source, String fingerprint) {

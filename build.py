@@ -27,10 +27,10 @@ import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-VERSION = '1.2.0'
+VERSION = '1.2.1'
 MOD_ID = 'bons_dlss_diet'
 DISPLAY = 'Bons DLSS Diet'
-EPOCH = (2026, 10, 21, 0, 0, 0)
+EPOCH = (2026, 12, 25, 0, 0, 0)
 MC_SRG = '1.20.1-20230612.114412'
 LWJGL = '3.3.1'
 THIRD = HERE / 'third_party'

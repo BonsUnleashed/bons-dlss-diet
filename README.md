@@ -1,4 +1,4 @@
-![Bons DLSS Diet cover - AI-generated promotional concept art](https://github.com/BonsUnleashed/bons-dlss-diet/releases/download/v1.2.0/bons-dlss-diet-cover.png)
+![Bons DLSS Diet cover - AI-generated promotional concept art](https://github.com/BonsUnleashed/bons-dlss-diet/releases/download/v1.2.1/bons-dlss-diet-cover.png)
 
 # Bons DLSS Diet
 
@@ -6,9 +6,13 @@
 
 NVIDIA DLSS for Complementary Unbound shaders on Minecraft 1.20.1 Forge. Everything is in one jar.
 
-**[Download 1.2.0](https://github.com/BonsUnleashed/bons-dlss-diet/releases/tag/v1.2.0)** for Minecraft 1.20.1 Forge · [Changelog](CHANGELOG.md) · [Build from source](BUILDING.md)
+**[Download 1.2.1](https://github.com/BonsUnleashed/bons-dlss-diet/releases/tag/v1.2.1)** for Minecraft 1.20.1 Forge · [Changelog](CHANGELOG.md) · [Build from source](BUILDING.md)
 
 Requires Oculus with Embeddium, Complementary Unbound r5.7.1 with Euphoria Patches 1.8.6, Windows and an NVIDIA RTX card. Client only. Free, MIT licensed. Also on Modrinth.
+
+## New in 1.2.1
+
+The game starts faster when several copies of Complementary are in your shaderpacks folder: the mod looks at a pack's file names before it reads the pack. DLSS and the picture are the same as in 1.2.0.
 
 ## New in 1.2.0
 
@@ -68,7 +72,7 @@ NVIDIA's DLSS library is included in the jar.
 
 ## Install
 
-1. Put `bons_dlss_diet-1.2.0.jar` in your mods folder with the mods above and start the game.
+1. Put `bons_dlss_diet-1.2.1.jar` in your mods folder with the mods above and start the game.
 2. Options, Video Settings, Shader Packs: choose `ComplementaryUnbound_r5.7.1 + EuphoriaPatches_1.8.6 + DLSS`.
 3. Play. DLSS is on. Restart the game once when convenient for the full frame rate (see below).
 

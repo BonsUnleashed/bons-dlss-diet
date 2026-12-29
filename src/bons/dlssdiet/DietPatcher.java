@@ -135,10 +135,15 @@ public final class DietPatcher {
 
     /** Is this (unpatched) pack one the patch was made for? Complementary Unbound r5.7.1 + Euphoria Patches 1.8.6. */
     public static String unsupportedReason(String name, Map<String, byte[]> pack) {
-        if (pack.containsKey("shaders/lib/sr/srCommon.glsl")) {
+        return unsupportedReason(name, pack::containsKey);
+    }
+
+    /** The same question with another way to ask for a file of the pack (since 1.2.1: without reading the pack). */
+    public static String unsupportedReason(String name, java.util.function.Predicate<String> has) {
+        if (has.test("shaders/lib/sr/srCommon.glsl")) {
             return "already carries the patch";
         }
-        if (!pack.containsKey("shaders/shaders.properties") || !pack.containsKey("shaders/lib/common.glsl")) {
+        if (!has.test("shaders/shaders.properties") || !has.test("shaders/lib/common.glsl")) {
             return "not a Complementary-style shader pack (no shaders/shaders.properties)";
         }
         if (!name.startsWith("ComplementaryUnbound_r5.7.1 + EuphoriaPatches_1.8.6")) {

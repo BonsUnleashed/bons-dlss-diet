@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.1 (29 December 2026)
+
+- Faster start when several copies of Complementary are in the shaderpacks folder. 1.2.0 read every file of every Complementary Unbound pack three times in each start of the game, only to find the pack it is made for. With large packs that took seconds. 1.2.1 looks at the file names first and reads only that pack.
+- The first check runs beside the start of the game instead of holding it up.
+- Nothing else changed: the same DLSS, the same picture, the same settings and the same `+ DLSS` copy. There is nothing to do after the update.
+- Same requirements as 1.2.0. Client only: Minecraft 1.20.1 Forge, Windows x64, NVIDIA RTX, Oculus 1.8.0, Embeddium and Complementary Unbound r5.7.1 with Euphoria Patches 1.8.6.
+
+Tested: the old and the new version side by side on copies of our shaderpacks folder, with files edited, deleted and damaged in between. Both left the same files every time. One full start of a large modpack with DLSS on showed no new error. The picture did not change, so no frame rate was measured again; the table on the project page is from 1.1.0.
+
 ## 1.2.0 (23 October 2026)
 
 - Reduces smearing on moving Valkyrien Skies ships, especially around lights while sailing at night. DLSS now receives motion for moving entities, ships, first-person hands and held items, including Better Combat weapon swings.
